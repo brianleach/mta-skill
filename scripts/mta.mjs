@@ -51,6 +51,7 @@ const subwayFeedUrl = (feed) => `${FEED_BASE}/nyct%2F${feed}`;
 const alertsFeedUrl = (feed) => `${FEED_BASE}/camsys%2F${feed}`;
 const BUS_SIRI_BASE = 'https://bustime.mta.info/api/siri';
 const BUS_OBA_BASE = 'https://bustime.mta.info/api/where';
+// HTTP intentional — MTA does not serve this endpoint over HTTPS (redirects back to HTTP)
 const GTFS_STATIC_URL = 'http://web.mta.info/developers/data/nyct/subway/google_transit.zip';
 
 const GTFS_DIR = path.join(os.homedir(), '.mta', 'gtfs');
