@@ -334,7 +334,6 @@ cd ~/.openclaw/skills/mta && npm install
 **Created for:** ClawdHub / OpenClaw
 **License:** MIT
 
-**Built by:** [Brian Leach](https://www.linkedin.com/in/bleach/) (bleach@gmail.com)
 
 **Credits:**
 - Transit data provided by [Metropolitan Transportation Authority (MTA)](https://www.mta.info)
