@@ -316,8 +316,36 @@ function parseCsvLine(line) {
   return fields;
 }
 
+const _csvCache = new Map();
+
 function loadCsv(filename) {
+  if (_csvCache.has(filename)) return _csvCache.get(filename);
   const filePath = path.join(GTFS_DIR, filename);
+  if (!fs.existsSync(filePath)) { _csvCache.set(filename, []); return []; }
+  let content = fs.readFileSync(filePath, 'utf-8');
+  if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
+  const lines = content.split(/\r?\n/).filter(l => l.trim());
+  if (lines.length === 0) { _csvCache.set(filename, []); return []; }
+  const headers = parseCsvLine(lines[0]);
+  const rows = [];
+  for (let i = 1; i < lines.length; i++) {
+    const vals = parseCsvLine(lines[i]);
+    const obj = {};
+    for (let j = 0; j < headers.length; j++) {
+      obj[headers[j]] = vals[j] || '';
+    }
+    rows.push(obj);
+  }
+  _csvCache.set(filename, rows);
+  return rows;
+}
+
+/**
+ * Load stop_times.txt with filtering during parse (avoids loading all rows into memory
+ * when only a subset is needed). filterFn receives a row object and returns true to keep.
+ */
+function loadStopTimesFiltered(filterFn) {
+  const filePath = path.join(GTFS_DIR, 'stop_times.txt');
   if (!fs.existsSync(filePath)) return [];
   let content = fs.readFileSync(filePath, 'utf-8');
   if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
@@ -331,7 +359,7 @@ function loadCsv(filename) {
     for (let j = 0; j < headers.length; j++) {
       obj[headers[j]] = vals[j] || '';
     }
-    rows.push(obj);
+    if (filterFn(obj)) rows.push(obj);
   }
   return rows;
 }
@@ -361,9 +389,8 @@ function loadTrips() {
 }
 
 function loadStopTimesForTrip(tripId) {
-  const rows = loadCsv('stop_times.txt');
-  return rows.filter(r => r.trip_id === tripId)
-    .sort((a, b) => parseInt(a.stop_sequence || '0') - parseInt(b.stop_sequence || '0'));
+  const rows = loadStopTimesFiltered(r => r.trip_id === tripId);
+  return rows.sort((a, b) => parseInt(a.stop_sequence || '0') - parseInt(b.stop_sequence || '0'));
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +505,15 @@ function getDirectionLabel(stopId, nyctDirection) {
 }
 
 // ---------------------------------------------------------------------------
+// Emoji helpers — route_type 1 = subway, 3 = bus
+// ---------------------------------------------------------------------------
+function modeEmoji(routeType) {
+  if (routeType === 1 || routeType === '1') return '🚇';
+  if (routeType === 3 || routeType === '3') return '🚌';
+  return '🚇'; // default to subway for MTA context
+}
+
+// ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
@@ -508,6 +544,7 @@ async function cmdArrivals(opts) {
   const stationName = opts.station;
   const stopSearch = opts['stop-search'];
   const lineFilter = opts.line;
+  const jsonOutput = opts.json;
 
   // Resolve station by name search
   if (stationName || stopSearch) {
@@ -563,7 +600,7 @@ async function cmdArrivals(opts) {
     feedsToFetch = ALL_FEEDS;
   }
 
-  console.log(`\n=== Subway Arrivals at: ${stationLabel} (${stationId}) ===\n`);
+  if (!jsonOutput) console.log(`\n=== 🚇 Subway Arrivals at: ${stationLabel} (${stationId}) ===\n`);
 
   // Fetch all relevant feeds in parallel
   const feedResults = await Promise.allSettled(
@@ -572,6 +609,7 @@ async function cmdArrivals(opts) {
 
   const now = localNow();
   const arrivals = [];
+  const allRtHeadsigns = new Set();
 
   for (const result of feedResults) {
     if (result.status !== 'fulfilled') continue;
@@ -614,6 +652,9 @@ async function cmdArrivals(opts) {
         const line = SUBWAY_LINES[routeId];
         const lineName = line ? line.name : routeId;
 
+        // Collect headsign for RT data (direction label acts as headsign)
+        if (dirLabel) allRtHeadsigns.add(dirLabel);
+
         arrivals.push({
           route: routeId,
           lineName,
@@ -630,13 +671,55 @@ async function cmdArrivals(opts) {
     }
   }
 
+  // Headsign filter: if RT data exists but no arrivals match, show available headsigns
+  const headsignFilter = opts.headsign;
+  if (headsignFilter && arrivals.length > 0) {
+    const filtered = arrivals.filter(a =>
+      a.direction.toLowerCase().includes(headsignFilter.toLowerCase())
+    );
+    if (filtered.length === 0) {
+      const available = [...allRtHeadsigns].join(', ') || 'none detected';
+      if (jsonOutput) {
+        console.log(JSON.stringify({ error: 'no_matching_headsign', headsign: headsignFilter, availableHeadsigns: [...allRtHeadsigns] }, null, 2));
+      } else {
+        console.log(`No arrivals matching headsign '${headsignFilter}'.`);
+        console.log(`Available headsigns: ${available}`);
+      }
+      return;
+    }
+    arrivals.length = 0;
+    arrivals.push(...filtered);
+  }
+
   if (!arrivals.length) {
-    console.log('No upcoming subway arrivals found.');
-    console.log('This may be due to reduced service (late night/weekend) or a temporary feed issue.');
+    if (jsonOutput) {
+      console.log(JSON.stringify({ station: stationLabel, stationId, arrivals: [] }, null, 2));
+    } else {
+      console.log('No upcoming subway arrivals found.');
+      console.log('This may be due to reduced service (late night/weekend) or a temporary feed issue.');
+    }
     return;
   }
 
   arrivals.sort((a, b) => a.minsAway - b.minsAway);
+
+  if (jsonOutput) {
+    console.log(JSON.stringify({
+      station: stationLabel,
+      stationId,
+      arrivals: arrivals.slice(0, 20).map(a => ({
+        route: a.route,
+        lineName: a.lineName,
+        direction: a.direction,
+        arrival: a.arrival,
+        minsAway: a.minsAway,
+        trainId: a.trainId || null,
+        scheduledTrack: a.scheduledTrack || null,
+        actualTrack: a.actualTrack || null,
+      })),
+    }, null, 2));
+    return;
+  }
 
   for (const a of arrivals.slice(0, 20)) {
     const eta = a.minsAway <= 0 ? 'Approaching' : a.minsAway === 1 ? '1 min' : `${a.minsAway} min`;
@@ -648,7 +731,7 @@ async function cmdArrivals(opts) {
     }
     const dirStr = a.direction ? ` — ${a.direction}` : '';
 
-    console.log(`  ${a.lineName}${dirStr}`);
+    console.log(`  🚇 ${a.lineName}${dirStr}`);
     console.log(`     ${a.arrival} (${eta})${trackStr}`);
     if (a.trainId) console.log(`     Train ${a.trainId}`);
     console.log();
@@ -659,6 +742,7 @@ async function cmdArrivals(opts) {
 
 async function cmdVehicles(opts) {
   const lineFilter = opts.line;
+  const jsonOutput = opts.json;
   if (!lineFilter) {
     console.log('Provide --line with a subway line (e.g., 1, A, L)');
     return;
@@ -672,7 +756,7 @@ async function cmdVehicles(opts) {
   }
 
   const line = SUBWAY_LINES[lineFilter];
-  console.log(`\nFetching ${line?.name || lineFilter} positions...`);
+  if (!jsonOutput) console.log(`\nFetching ${line?.name || lineFilter} positions...`);
 
   const feed = await parseSubwayFeed(feedName);
   const vehicles = [];
@@ -689,7 +773,7 @@ async function cmdVehicles(opts) {
     const trainId = nyctTrip.trainId || '';
     const direction = nyctTrip.direction || null;
     const stopId = v.stopId || '';
-    const status = v.currentStatus || 0; // 0=INCOMING_AT, 1=STOPPED_AT, 2=IN_TRANSIT_TO
+    const status = v.currentStatus || 0;
     const ts = v.timestamp;
 
     const dirLabel = getDirectionLabel(stopId, direction);
@@ -702,19 +786,28 @@ async function cmdVehicles(opts) {
       try { timeStr = fmtTime(toLocalDate(Number(ts))); } catch { timeStr = String(ts); }
     }
 
-    vehicles.push({ trainId, direction: dirLabel, stopName, status: statusStr, time: timeStr });
+    vehicles.push({ trainId, direction: dirLabel, stopName, stopId, status: statusStr, time: timeStr });
   }
 
   if (!vehicles.length) {
-    console.log(`No active trains found on ${line?.name || lineFilter}.`);
+    if (jsonOutput) {
+      console.log(JSON.stringify({ line: lineFilter, vehicles: [] }, null, 2));
+    } else {
+      console.log(`No active trains found on ${line?.name || lineFilter}.`);
+    }
     return;
   }
 
-  console.log(`\n=== ${line?.name || lineFilter} Positions (${vehicles.length} active) ===\n`);
+  if (jsonOutput) {
+    console.log(JSON.stringify({ line: lineFilter, lineName: line?.name || lineFilter, count: vehicles.length, vehicles }, null, 2));
+    return;
+  }
+
+  console.log(`\n=== 🚇 ${line?.name || lineFilter} Positions (${vehicles.length} active) ===\n`);
 
   for (const v of vehicles) {
     const dirStr = v.direction ? ` — ${v.direction}` : '';
-    console.log(`  Train ${v.trainId || '?'}${dirStr}`);
+    console.log(`  🚇 Train ${v.trainId || '?'}${dirStr}`);
     console.log(`     ${v.status} ${v.stopName}`);
     if (v.time) console.log(`     Last update: ${v.time}`);
     console.log();
@@ -729,6 +822,7 @@ async function cmdBusArrivals(opts) {
   let stopId = opts.stop;
   const stopSearch = opts['stop-search'];
   const routeFilter = opts.route;
+  const jsonOutput = opts.json;
 
   if (stopSearch) {
     // Use OneBusAway search — search nearby or by name
@@ -769,8 +863,8 @@ async function cmdBusArrivals(opts) {
   // Get stop name from first result
   const firstVj = visits[0]?.MonitoredVehicleJourney;
   const stopLabel = firstVj?.MonitoredCall?.StopPointName?.[0]?.value || stopId;
-  console.log(`\n=== Bus Arrivals at: ${stopLabel} (${stopId}) ===\n`);
 
+  const busArrivals = [];
   for (const visit of visits.slice(0, 15)) {
     const vj = visit?.MonitoredVehicleJourney;
     if (!vj) continue;
@@ -778,19 +872,18 @@ async function cmdBusArrivals(opts) {
     const routeRef = vj.LineRef || '';
     const route = routeRef.replace(/^MTA NYCT_|^MTABC_/, '');
     const dest = vj.DestinationName?.[0]?.value || '';
-    const direction = vj.DirectionRef === '0' ? '' : '';
 
     const mc = vj.MonitoredCall || {};
     const distances = mc.Extensions?.Distances || {};
     const stopsAway = distances.StopsFromCall ?? '';
     const distMiles = distances.DistanceFromCall ? (distances.DistanceFromCall / 1609.34).toFixed(1) : '';
 
-    // Expected arrival time
     let etaStr = '';
+    let minsAway = null;
     const expectedArrival = mc.ExpectedArrivalTime || mc.ExpectedDepartureTime;
     if (expectedArrival) {
       const arrTime = new Date(expectedArrival);
-      const minsAway = Math.round((arrTime.getTime() - Date.now()) / 60000);
+      minsAway = Math.round((arrTime.getTime() - Date.now()) / 60000);
       if (minsAway <= 0) etaStr = 'Approaching';
       else if (minsAway === 1) etaStr = '1 min';
       else etaStr = `${minsAway} min`;
@@ -801,13 +894,24 @@ async function cmdBusArrivals(opts) {
 
     const vehicleRef = vj.VehicleRef || '';
 
-    console.log(`  Route ${route} -> ${dest}`);
+    busArrivals.push({ route, destination: dest, eta: etaStr, minsAway, stopsAway, distMiles, vehicleRef });
+  }
+
+  if (jsonOutput) {
+    console.log(JSON.stringify({ stop: stopLabel, stopId, arrivals: busArrivals }, null, 2));
+    return;
+  }
+
+  console.log(`\n=== 🚌 Bus Arrivals at: ${stopLabel} (${stopId}) ===\n`);
+
+  for (const a of busArrivals) {
+    console.log(`  🚌 Route ${a.route} -> ${a.destination}`);
     let detailLine = `     `;
-    if (etaStr) detailLine += `${etaStr}`;
-    if (stopsAway !== '') detailLine += ` (${stopsAway} stops away)`;
-    if (distMiles) detailLine += ` — ${distMiles} mi`;
+    if (a.eta) detailLine += `${a.eta}`;
+    if (a.stopsAway !== '') detailLine += ` (${a.stopsAway} stops away)`;
+    if (a.distMiles) detailLine += ` — ${a.distMiles} mi`;
     console.log(detailLine);
-    if (vehicleRef) console.log(`     Vehicle ${vehicleRef}`);
+    if (a.vehicleRef) console.log(`     Vehicle ${a.vehicleRef}`);
     console.log();
   }
 }
@@ -818,6 +922,7 @@ async function cmdBusVehicles(opts) {
   if (!requireBusKey()) return;
 
   const route = opts.route;
+  const jsonOutput = opts.json;
   if (!route) {
     console.log('Provide --route with a bus route (e.g., M1, B52, Bx12)');
     return;
@@ -828,18 +933,19 @@ async function cmdBusVehicles(opts) {
 
   const delivery = data?.Siri?.ServiceDelivery?.VehicleMonitoringDelivery;
   if (!delivery || !delivery.length) {
-    console.log(`No vehicle data available for route ${route}.`);
+    if (jsonOutput) console.log(JSON.stringify({ route, vehicles: [] }, null, 2));
+    else console.log(`No vehicle data available for route ${route}.`);
     return;
   }
 
   const activities = delivery[0]?.VehicleActivity;
   if (!activities || !activities.length) {
-    console.log(`No active buses on route ${route}.`);
+    if (jsonOutput) console.log(JSON.stringify({ route, vehicles: [] }, null, 2));
+    else console.log(`No active buses on route ${route}.`);
     return;
   }
 
-  console.log(`\n=== Route ${route} Bus Positions (${activities.length} active) ===\n`);
-
+  const busVehicles = [];
   for (const activity of activities) {
     const vj = activity?.MonitoredVehicleJourney;
     if (!vj) continue;
@@ -855,12 +961,24 @@ async function cmdBusVehicles(opts) {
     const nextStop = mc.StopPointName?.[0]?.value || '';
 
     let statusStr = '';
-    if (progressStatus === 'layover') statusStr = '(layover)';
-    else if (progressStatus === 'prevTrip') statusStr = '(prev trip)';
+    if (progressStatus === 'layover') statusStr = 'layover';
+    else if (progressStatus === 'prevTrip') statusStr = 'prev trip';
 
-    console.log(`  Vehicle ${vehicleRef} -> ${dest} ${statusStr}`);
-    if (nextStop) console.log(`     Next stop: ${nextStop}`);
-    if (lat && lon) console.log(`     Position: (${lat}, ${lon}) bearing ${bearing || '?'}`);
+    busVehicles.push({ vehicleRef, destination: dest, status: statusStr, nextStop, lat, lon, bearing });
+  }
+
+  if (jsonOutput) {
+    console.log(JSON.stringify({ route, count: busVehicles.length, vehicles: busVehicles }, null, 2));
+    return;
+  }
+
+  console.log(`\n=== 🚌 Route ${route} Bus Positions (${busVehicles.length} active) ===\n`);
+
+  for (const v of busVehicles) {
+    const statusTag = v.status ? ` (${v.status})` : '';
+    console.log(`  🚌 Vehicle ${v.vehicleRef} -> ${v.destination}${statusTag}`);
+    if (v.nextStop) console.log(`     Next stop: ${v.nextStop}`);
+    if (v.lat && v.lon) console.log(`     Position: (${v.lat}, ${v.lon}) bearing ${v.bearing || '?'}`);
     console.log();
   }
 }
@@ -871,6 +989,7 @@ async function cmdAlerts(opts) {
   const lineFilter = opts.line;
   const subwayOnly = opts.subway;
   const busOnly = opts.bus;
+  const jsonOutput = opts.json;
 
   let feedUrl;
   if (subwayOnly) {
@@ -908,8 +1027,8 @@ async function cmdAlerts(opts) {
   }
 
   const scope = subwayOnly ? 'Subway' : busOnly ? 'Bus' : 'MTA';
-  console.log(`\n=== ${scope} Service Alerts (${entities.length} active) ===\n`);
 
+  const alertsList = [];
   for (const entity of entities) {
     const alert = entity.alert;
     if (!alert) continue;
@@ -941,16 +1060,27 @@ async function cmdAlerts(opts) {
       }
     }
 
-    // Determine severity icon from effect
     const effect = alert.effect || 0;
+    alertsList.push({ header, description: desc, routes: affected, periods, effect });
+  }
+
+  if (jsonOutput) {
+    console.log(JSON.stringify({ scope, count: alertsList.length, alerts: alertsList }, null, 2));
+    return;
+  }
+
+  console.log(`\n=== ${scope} Service Alerts (${alertsList.length} active) ===\n`);
+
+  for (const a of alertsList) {
     let icon = '';
-    if (effect === 1) icon = '  '; // NO_SERVICE
-    else if (effect === 2 || effect === 3) icon = '  '; // REDUCED_SERVICE / SIGNIFICANT_DELAYS
+    if (a.effect === 1) icon = '  '; // NO_SERVICE
+    else if (a.effect === 2 || a.effect === 3) icon = '  '; // REDUCED_SERVICE / SIGNIFICANT_DELAYS
     else icon = '  ';
 
-    console.log(`${icon} ${header}`);
-    if (affected.length) console.log(`   Routes: ${affected.join(', ')}`);
-    if (periods.length) console.log(`   Period: ${periods[0]}${periods.length > 1 ? ` (+${periods.length - 1} more)` : ''}`);
+    console.log(`${icon} ${a.header}`);
+    if (a.routes.length) console.log(`   Routes: ${a.routes.join(', ')}`);
+    if (a.periods.length) console.log(`   Period: ${a.periods[0]}${a.periods.length > 1 ? ` (+${a.periods.length - 1} more)` : ''}`);
+    let desc = a.description;
     if (desc) {
       if (desc.length > 300) desc = desc.slice(0, 300) + '...';
       console.log(`   ${desc}`);
@@ -961,14 +1091,25 @@ async function cmdAlerts(opts) {
 
 // ---- Routes ----
 
-function cmdRoutes() {
-  console.log('\n=== NYC Subway Lines ===\n');
+function cmdRoutes(opts) {
+  const jsonOutput = opts?.json;
   const order = ['1','2','3','4','5','6','7','A','C','E','B','D','F','M','G','J','Z','L','N','Q','R','W','GS','FS','H','SI'];
+
+  if (jsonOutput) {
+    const routes = order.filter(c => SUBWAY_LINES[c]).map(code => {
+      const line = SUBWAY_LINES[code];
+      return { code, name: line.name, color: line.color, route: line.route, terminals: line.terminals };
+    });
+    console.log(JSON.stringify({ routes }, null, 2));
+    return;
+  }
+
+  console.log('\n=== 🚇 NYC Subway Lines ===\n');
   for (const code of order) {
     const line = SUBWAY_LINES[code];
     if (!line) continue;
-    console.log(`  ${code.padEnd(4)} | ${line.color.padEnd(12)} | ${line.route}`);
-    console.log(`  ${''.padEnd(4)} | ${''.padEnd(12)} | ${line.terminals.join(' <-> ')}`);
+    console.log(`  🚇 ${code.padEnd(4)} | ${line.color.padEnd(12)} | ${line.route}`);
+    console.log(`  ${''.padEnd(5)} | ${''.padEnd(12)} | ${line.terminals.join(' <-> ')}`);
   }
 }
 
@@ -1005,20 +1146,29 @@ async function cmdBusRoutes() {
 // ---- Stops ----
 
 function cmdStops(opts) {
+  const jsonOutput = opts.json;
   if (opts.search) {
     const query = opts.search.toLowerCase();
 
-    // Search embedded stations
     const results = searchStation(query, null);
     if (!results.length) {
-      console.log(`No subway stations found matching '${opts.search}'.`);
+      if (jsonOutput) console.log(JSON.stringify({ query: opts.search, stops: [] }, null, 2));
+      else console.log(`No subway stations found matching '${opts.search}'.`);
       return;
     }
 
-    console.log(`\n=== Subway Stations matching '${opts.search}' (${results.length} found) ===\n`);
+    if (jsonOutput) {
+      console.log(JSON.stringify({
+        query: opts.search,
+        stops: results.slice(0, 25).map(s => ({ id: s.id, name: s.name, lines: s.lines || [] })),
+      }, null, 2));
+      return;
+    }
+
+    console.log(`\n=== 🚇 Subway Stations matching '${opts.search}' (${results.length} found) ===\n`);
     for (const s of results.slice(0, 25)) {
       const lineStr = s.lines?.length ? ` (${s.lines.join(', ')})` : '';
-      console.log(`  ${s.name}${lineStr}`);
+      console.log(`  🚇 ${s.name}${lineStr}`);
       console.log(`     ID: ${s.id}`);
       console.log();
     }
@@ -1042,10 +1192,23 @@ function cmdStops(opts) {
     }
     nearby.sort((a, b) => a[0] - b[0]);
 
-    if (!nearby.length) { console.log(`No subway stations within ${radius} miles of (${lat}, ${lon}).`); return; }
-    console.log(`\n=== Nearby Subway Stations (${nearby.length} within ${radius} mi) ===\n`);
+    if (!nearby.length) {
+      if (jsonOutput) console.log(JSON.stringify({ lat, lon, radius, stops: [] }, null, 2));
+      else console.log(`No subway stations within ${radius} miles of (${lat}, ${lon}).`);
+      return;
+    }
+
+    if (jsonOutput) {
+      console.log(JSON.stringify({
+        lat, lon, radius,
+        stops: nearby.slice(0, 20).map(([dist, s]) => ({ id: s.stop_id, name: s.stop_name, distance: parseFloat(dist.toFixed(2)) })),
+      }, null, 2));
+      return;
+    }
+
+    console.log(`\n=== 🚇 Nearby Subway Stations (${nearby.length} within ${radius} mi) ===\n`);
     for (const [dist, s] of nearby.slice(0, 20)) {
-      console.log(`  ${s.stop_name} — ${dist.toFixed(2)} mi`);
+      console.log(`  🚇 ${s.stop_name} — ${dist.toFixed(2)} mi`);
       console.log(`     ID: ${s.stop_id}`);
       console.log();
     }
@@ -1116,6 +1279,7 @@ async function cmdBusStops(opts) {
 
 async function cmdRouteInfo(opts) {
   const lineFilter = opts.line;
+  const jsonOutput = opts.json;
   if (!lineFilter) {
     console.log('Provide --line with a subway line (e.g., A, 1, L)');
     return;
@@ -1127,9 +1291,11 @@ async function cmdRouteInfo(opts) {
     return;
   }
 
-  console.log(`\n=== ${line.name} — ${line.route} ===`);
-  console.log(`    Color: ${line.color}  |  Terminals: ${line.terminals.join(' <-> ')}`);
-  console.log();
+  if (!jsonOutput) {
+    console.log(`\n=== 🚇 ${line.name} — ${line.route} ===`);
+    console.log(`    Color: ${line.color}  |  Terminals: ${line.terminals.join(' <-> ')}`);
+    console.log();
+  }
 
   if (!ensureGtfs()) return;
 
@@ -1167,10 +1333,23 @@ async function cmdRouteInfo(opts) {
   const stopTimes = loadStopTimesForTrip(sampleTrip.trip_id);
 
   if (stopTimes.length) {
-    console.log(`Stops (${sampleTrip.trip_headsign || 'direction 0'}):`);
-    for (const st of stopTimes) {
-      const sname = stops[st.stop_id]?.stop_name || st.stop_id;
-      console.log(`  ${(st.stop_sequence || '').padStart(3)}. ${sname} (ID: ${st.stop_id})`);
+    if (jsonOutput) {
+      const stopsList = stopTimes.map(st => ({
+        stopId: st.stop_id,
+        name: stops[st.stop_id]?.stop_name || st.stop_id,
+        sequence: parseInt(st.stop_sequence || '0'),
+      }));
+      console.log(JSON.stringify({
+        line: lineFilter, name: line.name, route: line.route, color: line.color,
+        terminals: line.terminals, headsign: sampleTrip.trip_headsign || null,
+        stops: stopsList,
+      }, null, 2));
+    } else {
+      console.log(`Stops (${sampleTrip.trip_headsign || 'direction 0'}):`);
+      for (const st of stopTimes) {
+        const sname = stops[st.stop_id]?.stop_name || st.stop_id;
+        console.log(`  ${(st.stop_sequence || '').padStart(3)}. ${sname} (ID: ${st.stop_id})`);
+      }
     }
   }
 }
@@ -1201,6 +1380,9 @@ Commands:
 
 Subway Lines: 1-7, A, C, E, B, D, F, M, G, J, Z, L, N, Q, R, W, S (shuttles), SIR
 
+Options:
+  --json          Output structured JSON instead of formatted text
+
 Environment: MTA_BUS_API_KEY (free, for bus commands only — subway works without any key)`);
     return;
   }
@@ -1218,6 +1400,8 @@ Environment: MTA_BUS_API_KEY (free, for bus commands only — subway works witho
     radius: { type: 'string' },
     subway: { type: 'boolean' },
     bus: { type: 'boolean' },
+    json: { type: 'boolean' },
+    headsign: { type: 'string' },
   };
 
   let opts = {};
@@ -1236,7 +1420,7 @@ Environment: MTA_BUS_API_KEY (free, for bus commands only — subway works witho
     vehicles: () => cmdVehicles(opts),
     'bus-vehicles': () => cmdBusVehicles(opts),
     alerts: () => cmdAlerts(opts),
-    routes: () => cmdRoutes(),
+    routes: () => cmdRoutes(opts),
     'bus-routes': () => cmdBusRoutes(),
     stops: () => cmdStops(opts),
     'bus-stops': () => cmdBusStops(opts),
