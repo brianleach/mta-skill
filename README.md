@@ -302,17 +302,19 @@ cd ~/.openclaw/skills/mta && npm install
 
 ---
 
-## MTA Fares Reference (2025)
+## MTA Fares Reference (2026)
 
 | Fare Type | Price |
 |-----------|-------|
-| Subway/Bus (OMNY or MetroCard) | $2.90 |
+| Subway/Bus (OMNY tap) | $3.00 |
 | Bus-to-bus / subway-to-bus transfer | Free within 2 hours |
-| Express Bus | $7.00 |
-| 7-Day Unlimited | $34.00 |
-| 30-Day Unlimited | $132.00 |
-| Single Ride (vending machine only) | $3.25 |
-| Reduced Fare | $1.45 |
+| Express Bus | $7.25 |
+| 7-Day Subway/Bus Fare Cap | $35.00 |
+| 7-Day Express Bus Fare Cap | $67.00 |
+| Single Ride (vending machine only / no transfers) | $3.50 |
+| Reduced Fare | $1.50 |
+
+Payment via OMNY (contactless tap). Free transfers between subway and bus within 2 hours with OMNY. Note: The MTA is fully transitioning to OMNY in 2026; unlimited and pay-per-trip MetroCards are being phased out in favor of rolling fare caps.
 
 ---
 
