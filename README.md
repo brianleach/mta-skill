@@ -311,7 +311,7 @@ cd ~/.openclaw/skills/mta && npm install
 | Express Bus | $7.25 |
 | 7-Day Subway/Bus Fare Cap | $35.00 |
 | 7-Day Express Bus Fare Cap | $67.00 |
-| Single Ride (vending machine only / no transfers) | $3.50 |
+| Single Ride (vending machine only / bus-to-bus transfer only) | $3.50 |
 | Reduced Fare | $1.50 |
 
 Payment via OMNY (contactless tap). Free transfers between subway and bus within 2 hours with OMNY. Note: The MTA is fully transitioning to OMNY in 2026; unlimited and pay-per-trip MetroCards are being phased out in favor of rolling fare caps.
